@@ -15,8 +15,8 @@ use ratatui::{
 use std::{
     collections::HashMap,
     env,
-    io::{self, stdout},
-    os::unix::fs::MetadataExt,
+    io::{self, stdout, Read, Write},
+    os::unix::fs::{symlink, MetadataExt},
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -24,7 +24,7 @@ use std::{
         Arc, Mutex,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Parser)]
@@ -52,6 +52,29 @@ struct ScanState {
     restore_path: Option<Vec<String>>,
 }
 
+struct MoveDialog {
+    source_path: PathBuf,
+    source_size: u64,
+    targets: Vec<PathBuf>,
+    selected: usize,
+    in_custom: bool,
+    custom_input: String,
+    tab_completions: Vec<String>,
+    tab_index: usize,
+    tab_prefix: String,
+}
+
+struct MoveProgress {
+    bytes_copied: Arc<AtomicU64>,
+    total_bytes: u64,
+    done: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
+    error: Arc<Mutex<Option<String>>>,
+    dest_dir: PathBuf,
+    started_at: Instant,
+    _handle: thread::JoinHandle<()>,
+}
+
 struct App {
     root: Entry,
     scan_path: PathBuf,
@@ -63,6 +86,11 @@ struct App {
     message: Option<String>,
     scanning: Option<ScanState>,
     frame_count: usize,
+    move_dialog: Option<MoveDialog>,
+    move_progress: Option<MoveProgress>,
+    move_history: Vec<PathBuf>,
+    confirm_move_mkdir: Option<(PathBuf, PathBuf)>,
+    confirm_move_overwrite: Option<(PathBuf, PathBuf)>,
 }
 
 fn scan_directory(path: &Path, progress: &AtomicU64, cancel: &AtomicBool) -> Entry {
@@ -270,6 +298,11 @@ impl App {
             message: None,
             scanning: None,
             frame_count: 0,
+            move_dialog: None,
+            move_progress: None,
+            move_history: load_move_history(),
+            confirm_move_mkdir: None,
+            confirm_move_overwrite: None,
         }
     }
 
@@ -501,6 +534,425 @@ impl App {
 
         Some((deleted_path, deleted_size))
     }
+
+    fn update_move_history(&mut self, target: &Path) {
+        self.move_history.retain(|p| p != target);
+        self.move_history.insert(0, target.to_path_buf());
+        self.move_history.truncate(5);
+        save_move_history(&self.move_history);
+    }
+
+    fn open_move_dialog(&mut self) {
+        let Some(entry) = self.selected_entry() else { return };
+        let source_path = entry.path.clone();
+        let source_size = entry.size;
+
+        let home = env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+        let home_path = PathBuf::from(home);
+
+        let mut targets = self.move_history.clone();
+        if !targets.contains(&home_path) {
+            targets.push(home_path);
+        }
+
+        self.move_dialog = Some(MoveDialog {
+            source_path,
+            source_size,
+            targets,
+            selected: 0,
+            in_custom: false,
+            custom_input: String::new(),
+            tab_completions: Vec::new(),
+            tab_index: 0,
+            tab_prefix: String::new(),
+        });
+    }
+
+    fn handle_move_dialog_key(&mut self, code: KeyCode) {
+        // Handle cases that close the dialog first (avoids borrow issues)
+        match code {
+            KeyCode::Enter => {
+                let dialog = self.move_dialog.as_ref().unwrap();
+                let dest_dir = if dialog.in_custom {
+                    PathBuf::from(&dialog.custom_input)
+                } else if dialog.selected < dialog.targets.len() {
+                    dialog.targets[dialog.selected].clone()
+                } else {
+                    PathBuf::from(&dialog.custom_input)
+                };
+                let source_path = dialog.source_path.clone();
+                self.move_dialog = None;
+                self.execute_move(&source_path, &dest_dir);
+                return;
+            }
+            KeyCode::Esc => {
+                self.move_dialog = None;
+                self.message = Some("Move cancelled".to_string());
+                return;
+            }
+            _ => {}
+        }
+
+        let dialog = self.move_dialog.as_mut().unwrap();
+        let target_count = dialog.targets.len();
+
+        match code {
+            KeyCode::Up => {
+                if dialog.selected > 0 {
+                    dialog.selected -= 1;
+                }
+                dialog.in_custom = dialog.selected == target_count;
+            }
+            KeyCode::Down => {
+                if dialog.selected < target_count {
+                    dialog.selected += 1;
+                }
+                dialog.in_custom = dialog.selected == target_count;
+            }
+            KeyCode::Tab => {
+                if !dialog.in_custom {
+                    // Copy selected target path to custom input as starting point
+                    if dialog.selected < dialog.targets.len() {
+                        let path = dialog.targets[dialog.selected].display().to_string();
+                        dialog.custom_input = format!("{}/", path.trim_end_matches('/'));
+                    }
+                    dialog.selected = target_count;
+                    dialog.in_custom = true;
+                    dialog.tab_prefix.clear();
+                    dialog.tab_completions.clear();
+                }
+                tab_complete_move_dialog(dialog);
+            }
+            KeyCode::Backspace => {
+                if !dialog.in_custom {
+                    dialog.selected = target_count;
+                    dialog.in_custom = true;
+                }
+                dialog.custom_input.pop();
+                dialog.tab_prefix.clear();
+                dialog.tab_completions.clear();
+            }
+            KeyCode::Char(c) => {
+                if !dialog.in_custom {
+                    dialog.selected = target_count;
+                    dialog.in_custom = true;
+                }
+                dialog.custom_input.push(c);
+                dialog.tab_prefix.clear();
+                dialog.tab_completions.clear();
+            }
+            _ => {}
+        }
+    }
+
+    fn execute_move(&mut self, source: &Path, dest_dir: &Path) {
+        if !dest_dir.is_dir() {
+            if dest_dir.exists() {
+                self.message = Some(format!("Not a directory: {}", dest_dir.display()));
+            } else {
+                self.confirm_move_mkdir =
+                    Some((source.to_path_buf(), dest_dir.to_path_buf()));
+            }
+            return;
+        }
+
+        let file_name = match source.file_name() {
+            Some(n) => n,
+            None => {
+                self.message = Some("Cannot determine file name".to_string());
+                return;
+            }
+        };
+
+        let dest_path = dest_dir.join(file_name);
+        if dest_path.exists() {
+            self.confirm_move_overwrite =
+                Some((source.to_path_buf(), dest_dir.to_path_buf()));
+            return;
+        }
+
+        self.do_move(source, dest_dir, &dest_path);
+    }
+
+    fn force_move(&mut self, source: &Path, dest_dir: &Path) {
+        let file_name = match source.file_name() {
+            Some(n) => n,
+            None => {
+                self.message = Some("Cannot determine file name".to_string());
+                return;
+            }
+        };
+        let dest_path = dest_dir.join(file_name);
+
+        // Remove existing destination first
+        if dest_path.exists() {
+            let result = if dest_path.is_dir() {
+                std::fs::remove_dir_all(&dest_path)
+            } else {
+                std::fs::remove_file(&dest_path)
+            };
+            if let Err(e) = result {
+                self.message = Some(format!("Failed to remove existing: {}", e));
+                return;
+            }
+        }
+
+        self.do_move(source, dest_dir, &dest_path);
+    }
+
+    fn do_move(&mut self, source: &Path, dest_dir: &Path, dest_path: &Path) {
+        match std::fs::rename(source, dest_path) {
+            Ok(_) => {
+                self.delete_selected();
+                self.update_move_history(dest_dir);
+                self.message = Some(format!("Moved to {}", dest_dir.display()));
+            }
+            Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+                self.start_cross_device_move(source, dest_dir);
+            }
+            Err(e) => {
+                self.message = Some(format!("Move error: {}", e));
+            }
+        }
+    }
+
+    fn start_cross_device_move(&mut self, source: &Path, dest_dir: &Path) {
+        let bytes_copied = Arc::new(AtomicU64::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+        let total_bytes = self.selected_entry().map(|e| e.size).unwrap_or(0);
+
+        let bc = bytes_copied.clone();
+        let d = done.clone();
+        let ca = cancel.clone();
+        let err = error.clone();
+        let src = source.to_path_buf();
+        let dst = dest_dir.to_path_buf();
+
+        let handle = thread::spawn(move || {
+            match recursive_copy(&src, &dst, &bc, &ca) {
+                Ok(_) => {
+                    if ca.load(Ordering::Relaxed) {
+                        // Cancelled: clean up partial destination, keep source
+                        if let Some(name) = src.file_name() {
+                            let dest_path = dst.join(name);
+                            if dest_path.exists() {
+                                let _ = if dest_path.is_dir() {
+                                    std::fs::remove_dir_all(&dest_path)
+                                } else {
+                                    std::fs::remove_file(&dest_path)
+                                };
+                            }
+                        }
+                        *err.lock().unwrap() = Some("Cancelled".to_string());
+                    } else {
+                        let _ = if src.is_dir() {
+                            std::fs::remove_dir_all(&src)
+                        } else {
+                            std::fs::remove_file(&src)
+                        };
+                    }
+                }
+                Err(e) => {
+                    // Cleanup partial destination
+                    if let Some(name) = src.file_name() {
+                        let dest_path = dst.join(name);
+                        if dest_path.exists() {
+                            let _ = if dest_path.is_dir() {
+                                std::fs::remove_dir_all(&dest_path)
+                            } else {
+                                std::fs::remove_file(&dest_path)
+                            };
+                        }
+                    }
+                    *err.lock().unwrap() = Some(e.to_string());
+                }
+            }
+            d.store(true, Ordering::Release);
+        });
+
+        self.move_progress = Some(MoveProgress {
+            bytes_copied,
+            total_bytes,
+            done,
+            cancel,
+            error,
+            dest_dir: dest_dir.to_path_buf(),
+            started_at: Instant::now(),
+            _handle: handle,
+        });
+    }
+
+    fn check_move_complete(&mut self) {
+        let is_done = self
+            .move_progress
+            .as_ref()
+            .map(|p| p.done.load(Ordering::Acquire))
+            .unwrap_or(false);
+
+        if !is_done {
+            return;
+        }
+
+        let progress = self.move_progress.take().unwrap();
+        let error = progress.error.lock().unwrap().take();
+
+        if let Some(err) = error {
+            self.message = Some(format!("Move error: {}", err));
+        } else {
+            self.delete_selected();
+            self.update_move_history(&progress.dest_dir);
+            self.message = Some("Move complete".to_string());
+        }
+    }
+}
+
+fn move_history_path() -> PathBuf {
+    let home = env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+    PathBuf::from(home).join(".config/dusk/move_history")
+}
+
+fn load_move_history() -> Vec<PathBuf> {
+    let path = move_history_path();
+    std::fs::read_to_string(&path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.is_empty())
+        .take(5)
+        .map(PathBuf::from)
+        .collect()
+}
+
+fn save_move_history(history: &[PathBuf]) {
+    let path = move_history_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let content: String = history
+        .iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let _ = std::fs::write(&path, content);
+}
+
+fn tab_complete_move_dialog(dialog: &mut MoveDialog) {
+    let input = &dialog.custom_input;
+    let path = PathBuf::from(input);
+
+    let (parent, prefix) = if input.ends_with('/') {
+        (path.clone(), String::new())
+    } else {
+        let parent = path.parent().unwrap_or(Path::new("/")).to_path_buf();
+        let prefix = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        (parent, prefix)
+    };
+
+    if dialog.tab_prefix != prefix || dialog.tab_completions.is_empty() {
+        dialog.tab_prefix = prefix.clone();
+        dialog.tab_completions.clear();
+        dialog.tab_index = 0;
+
+        if let Ok(entries) = std::fs::read_dir(&parent) {
+            for entry in entries.flatten() {
+                if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if name.starts_with(&prefix) {
+                        dialog.tab_completions.push(name);
+                    }
+                }
+            }
+        }
+        dialog.tab_completions.sort();
+    }
+
+    if !dialog.tab_completions.is_empty() {
+        let completion = &dialog.tab_completions[dialog.tab_index];
+        let completed = parent.join(completion);
+        dialog.custom_input = format!("{}/", completed.display());
+        dialog.tab_index = (dialog.tab_index + 1) % dialog.tab_completions.len();
+    }
+}
+
+fn recursive_copy(src: &Path, dest_dir: &Path, bytes_copied: &AtomicU64, cancel: &AtomicBool) -> io::Result<()> {
+    let file_name = src
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no file name"))?;
+    let root_dest = dest_dir.join(file_name);
+
+    let metadata = std::fs::symlink_metadata(src)?;
+
+    if metadata.is_symlink() {
+        let target = std::fs::read_link(src)?;
+        symlink(&target, &root_dest)?;
+        return Ok(());
+    }
+
+    if !metadata.is_dir() {
+        let mut src_file = std::fs::File::open(src)?;
+        let mut dst_file = std::fs::File::create(&root_dest)?;
+        let mut buf = [0u8; 256 * 1024];
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let n = src_file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            dst_file.write_all(&buf[..n])?;
+            bytes_copied.fetch_add(n as u64, Ordering::Relaxed);
+        }
+        return Ok(());
+    }
+
+    // Directory: iterative walk to avoid stack overflow on deep trees
+    let mut stack: Vec<(PathBuf, PathBuf)> = vec![(src.to_path_buf(), root_dest)];
+
+    while let Some((src_dir, dst_dir)) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        std::fs::create_dir_all(&dst_dir)?;
+        for entry in std::fs::read_dir(&src_dir)? {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let entry = entry?;
+            let entry_path = entry.path();
+            let entry_dest = dst_dir.join(entry.file_name());
+            let meta = std::fs::symlink_metadata(&entry_path)?;
+
+            if meta.is_symlink() {
+                let target = std::fs::read_link(&entry_path)?;
+                symlink(&target, &entry_dest)?;
+            } else if meta.is_dir() {
+                stack.push((entry_path, entry_dest));
+            } else {
+                let mut src_file = std::fs::File::open(&entry_path)?;
+                let mut dst_file = std::fs::File::create(&entry_dest)?;
+                let mut buf = [0u8; 256 * 1024];
+                loop {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
+                    let n = src_file.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    dst_file.write_all(&buf[..n])?;
+                    bytes_copied.fetch_add(n as u64, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn draw(f: &mut Frame, app: &App) {
@@ -515,10 +967,18 @@ fn draw(f: &mut Frame, app: &App) {
     draw_tree(f, app, chunks[1]);
     draw_footer(f, app, chunks[2]);
 
-    if let Some((ref path, size)) = app.confirm_delete {
-        draw_delete_overlay(f, path, size);
-    } else if let Some(ref scan) = app.scanning {
+    if let Some(ref scan) = app.scanning {
         draw_scan_overlay(f, scan, app.frame_count);
+    } else if let Some(ref progress) = app.move_progress {
+        draw_move_progress_overlay(f, progress, app.frame_count);
+    } else if let Some((_, ref dest_dir)) = app.confirm_move_mkdir {
+        draw_mkdir_overlay(f, dest_dir);
+    } else if let Some((ref source, ref dest_dir)) = app.confirm_move_overwrite {
+        draw_overwrite_overlay(f, &dest_dir.join(source.file_name().unwrap()));
+    } else if let Some((ref path, size)) = app.confirm_delete {
+        draw_delete_overlay(f, path, size);
+    } else if let Some(ref dialog) = app.move_dialog {
+        draw_move_dialog(f, dialog);
     }
 }
 
@@ -712,7 +1172,10 @@ fn draw_delete_overlay(f: &mut Frame, path: &Path, size: u64) {
 
 fn draw_scan_overlay(f: &mut Frame, scan: &ScanState, frame_count: usize) {
     let area = f.area();
-    let spinner_frames = ['\u{280b}', '\u{2819}', '\u{2839}', '\u{2838}', '\u{283c}', '\u{2834}', '\u{2826}', '\u{2827}', '\u{2807}', '\u{280f}'];
+    let spinner_frames = [
+        '\u{280b}', '\u{2819}', '\u{2839}', '\u{2838}', '\u{283c}', '\u{2834}', '\u{2826}',
+        '\u{2827}', '\u{2807}', '\u{280f}',
+    ];
     let spinner = spinner_frames[frame_count % spinner_frames.len()];
     let count = scan.progress.load(Ordering::Relaxed);
     let text = format!("{} Scanning... {} files", spinner, count);
@@ -730,9 +1193,256 @@ fn draw_scan_overlay(f: &mut Frame, scan: &ScanState, frame_count: usize) {
     f.render_widget(paragraph, popup_area);
 }
 
+fn draw_mkdir_overlay(f: &mut Frame, dest_dir: &Path) {
+    let area = f.area();
+    let dir_str = dest_dir.display().to_string();
+
+    let popup_width = (area.width * 2 / 3).clamp(30, area.width.saturating_sub(4));
+    let inner_width = popup_width.saturating_sub(2) as usize;
+
+    let display_dir = if dir_str.len() > inner_width {
+        let keep = inner_width.saturating_sub(3);
+        format!("...{}", &dir_str[dir_str.len() - keep..])
+    } else {
+        dir_str
+    };
+
+    let line1 = Line::from(vec![Span::styled(
+        format!("Create {}?", display_dir),
+        Style::default()
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD),
+    )]);
+    let line2 = Line::from(vec![
+        Span::styled(
+            "y",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("/N  ", Style::default().fg(Color::DarkGray)),
+    ]);
+
+    let popup_height = 4u16;
+    let x = area.width.saturating_sub(popup_width) / 2;
+    let y = area.height.saturating_sub(popup_height) / 2;
+    let popup_area = Rect::new(x, y, popup_width, popup_height);
+
+    f.render_widget(Clear, popup_area);
+    let paragraph = Paragraph::new(vec![line1, line2])
+        .alignment(Alignment::Center)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" Create directory? ")
+                .border_style(Style::default().fg(Color::Cyan)),
+        );
+    f.render_widget(paragraph, popup_area);
+}
+
+fn draw_overwrite_overlay(f: &mut Frame, dest_path: &Path) {
+    let area = f.area();
+    let path_str = dest_path.display().to_string();
+
+    let popup_width = (area.width * 2 / 3).clamp(30, area.width.saturating_sub(4));
+    let inner_width = popup_width.saturating_sub(2) as usize;
+
+    let display_path = if path_str.len() > inner_width {
+        let keep = inner_width.saturating_sub(3);
+        format!("...{}", &path_str[path_str.len() - keep..])
+    } else {
+        path_str
+    };
+
+    let line1 = Line::from(vec![Span::styled(
+        format!("Overwrite {}?", display_path),
+        Style::default()
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD),
+    )]);
+    let line2 = Line::from(vec![
+        Span::styled(
+            "y",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("/N  ", Style::default().fg(Color::DarkGray)),
+    ]);
+
+    let popup_height = 4u16;
+    let x = area.width.saturating_sub(popup_width) / 2;
+    let y = area.height.saturating_sub(popup_height) / 2;
+    let popup_area = Rect::new(x, y, popup_width, popup_height);
+
+    f.render_widget(Clear, popup_area);
+    let paragraph = Paragraph::new(vec![line1, line2])
+        .alignment(Alignment::Center)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" Overwrite? ")
+                .border_style(Style::default().fg(Color::Yellow)),
+        );
+    f.render_widget(paragraph, popup_area);
+}
+
+fn draw_move_dialog(f: &mut Frame, dialog: &MoveDialog) {
+    let area = f.area();
+    let popup_width = (area.width * 2 / 3).clamp(40, area.width.saturating_sub(4));
+    let inner_width = popup_width.saturating_sub(2) as usize;
+
+    let content_lines = 3 + dialog.targets.len() + 3;
+    let popup_height = (content_lines as u16 + 2).min(area.height.saturating_sub(4));
+
+    let x = area.width.saturating_sub(popup_width) / 2;
+    let y = area.height.saturating_sub(popup_height) / 2;
+    let popup_area = Rect::new(x, y, popup_width, popup_height);
+
+    f.render_widget(Clear, popup_area);
+
+    let mut lines = Vec::new();
+
+    // Source path with size
+    let path_str = dialog.source_path.display().to_string();
+    let size_str = format_size(dialog.source_size);
+    let display_path = if path_str.len() + size_str.len() + 4 > inner_width {
+        let keep = inner_width.saturating_sub(size_str.len() + 7);
+        format!("...{}", &path_str[path_str.len().saturating_sub(keep)..])
+    } else {
+        path_str
+    };
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!(" {}", display_path),
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("  ({})", size_str),
+            Style::default().fg(Color::Yellow),
+        ),
+    ]));
+
+    lines.push(Line::from(""));
+
+    // Target list
+    for (i, target) in dialog.targets.iter().enumerate() {
+        let is_selected = !dialog.in_custom && dialog.selected == i;
+        let indicator = if is_selected { " > " } else { "   " };
+        let target_str = target.display().to_string();
+        let style = if is_selected {
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::White)
+        };
+        lines.push(Line::from(vec![
+            Span::styled(indicator, Style::default().fg(Color::Cyan)),
+            Span::styled(target_str, style),
+        ]));
+    }
+
+    lines.push(Line::from(""));
+
+    // Custom input
+    let custom_style = if dialog.in_custom {
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+    let cursor_indicator = if dialog.in_custom { " > " } else { "   " };
+    lines.push(Line::from(vec![
+        Span::styled(cursor_indicator, Style::default().fg(Color::Cyan)),
+        Span::styled("Path: ", Style::default().fg(Color::DarkGray)),
+        Span::styled(format!("{}_", dialog.custom_input), custom_style),
+    ]));
+
+    // Hints
+    lines.push(Line::from(Span::styled(
+        " Enter:confirm  Esc:cancel  Tab:complete",
+        Style::default().fg(Color::DarkGray),
+    )));
+
+    let paragraph = Paragraph::new(lines).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(" Move ")
+            .border_style(Style::default().fg(Color::Cyan)),
+    );
+    f.render_widget(paragraph, popup_area);
+}
+
+fn format_eta(secs: u64) -> String {
+    if secs >= 3600 {
+        format!("{}h{}m", secs / 3600, (secs % 3600) / 60)
+    } else if secs >= 60 {
+        format!("{}m{}s", secs / 60, secs % 60)
+    } else {
+        format!("{}s", secs)
+    }
+}
+
+fn draw_move_progress_overlay(f: &mut Frame, progress: &MoveProgress, frame_count: usize) {
+    let area = f.area();
+    let spinner_frames = [
+        '\u{280b}', '\u{2819}', '\u{2839}', '\u{2838}', '\u{283c}', '\u{2834}', '\u{2826}',
+        '\u{2827}', '\u{2807}', '\u{280f}',
+    ];
+    let spinner = spinner_frames[frame_count % spinner_frames.len()];
+    let copied = progress.bytes_copied.load(Ordering::Relaxed);
+    let elapsed = progress.started_at.elapsed().as_secs_f64();
+
+    let eta_str = if copied > 0 && elapsed > 0.5 && progress.total_bytes > copied {
+        let remaining = progress.total_bytes - copied;
+        let rate = copied as f64 / elapsed;
+        let eta_secs = (remaining as f64 / rate) as u64;
+        format!("  ~{} left", format_eta(eta_secs))
+    } else {
+        String::new()
+    };
+
+    let text = format!(
+        "{} {} / {}{}",
+        spinner,
+        format_size(copied),
+        format_size(progress.total_bytes),
+        eta_str
+    );
+
+    let ratio = if progress.total_bytes > 0 {
+        copied as f64 / progress.total_bytes as f64
+    } else {
+        0.0
+    };
+
+    let popup_width = (text.len() as u16 + 4).clamp(30, area.width.saturating_sub(4));
+    let popup_height = 5u16;
+    let x = area.width.saturating_sub(popup_width) / 2;
+    let y = area.height.saturating_sub(popup_height) / 2;
+    let popup_area = Rect::new(x, y, popup_width, popup_height);
+
+    let bar_width = popup_width.saturating_sub(2) as usize;
+    let bar_spans = make_bar_spans(ratio, bar_width, Style::default(), Color::Rgb(40, 40, 40));
+
+    f.render_widget(Clear, popup_area);
+    let paragraph = Paragraph::new(vec![
+        Line::from(bar_spans),
+        Line::from(text),
+        Line::from(Span::styled(" Esc:cancel", Style::default().fg(Color::DarkGray))),
+    ])
+    .alignment(Alignment::Center)
+    .block(Block::default().borders(Borders::ALL).title(" Moving... "));
+    f.render_widget(paragraph, popup_area);
+}
+
 fn draw_footer(f: &mut Frame, _app: &App, area: Rect) {
     let hints =
-        " \u{2191}/k \u{2193}/j:nav  \u{2192}/l/Enter:open  \u{2190}/h/Bksp:back  d/Del:delete  r:rescan  s:sudo  .:hidden  q:quit";
+        " \u{2191}/k \u{2193}/j:nav  \u{2192}/l/Enter:open  \u{2190}/h/Bksp:back  d/Del:delete  m:move  r:rescan  s:sudo  .:hidden  q:quit";
     let footer = Paragraph::new(Span::styled(hints, Style::default().fg(Color::DarkGray)));
     f.render_widget(footer, area);
 }
@@ -755,6 +1465,10 @@ fn main() -> io::Result<()> {
             app.frame_count = app.frame_count.wrapping_add(1);
             app.check_scan_complete();
         }
+        if app.move_progress.is_some() {
+            app.frame_count = app.frame_count.wrapping_add(1);
+            app.check_move_complete();
+        }
 
         terminal.draw(|f| draw(f, &app))?;
 
@@ -766,6 +1480,22 @@ fn main() -> io::Result<()> {
                         KeyCode::Char('q') => break,
                         KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                             break
+                        }
+                        _ => continue,
+                    }
+                }
+
+                if app.move_progress.is_some() {
+                    match key.code {
+                        KeyCode::Char('q') => break,
+                        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            break
+                        }
+                        KeyCode::Esc => {
+                            if let Some(ref progress) = app.move_progress {
+                                progress.cancel.store(true, Ordering::Relaxed);
+                            }
+                            continue;
                         }
                         _ => continue,
                     }
@@ -797,6 +1527,39 @@ fn main() -> io::Result<()> {
                     continue;
                 }
 
+                if app.confirm_move_overwrite.is_some() {
+                    let (source, dest_dir) = app.confirm_move_overwrite.take().unwrap();
+                    if key.code == KeyCode::Char('y') || key.code == KeyCode::Char('Y') {
+                        app.force_move(&source, &dest_dir);
+                    } else {
+                        app.message = Some("Move cancelled".to_string());
+                    }
+                    continue;
+                }
+
+                if app.confirm_move_mkdir.is_some() {
+                    let (source, dest_dir) = app.confirm_move_mkdir.take().unwrap();
+                    if key.code == KeyCode::Char('y') || key.code == KeyCode::Char('Y') {
+                        match std::fs::create_dir_all(&dest_dir) {
+                            Ok(_) => {
+                                app.execute_move(&source, &dest_dir);
+                            }
+                            Err(e) => {
+                                app.message =
+                                    Some(format!("Failed to create directory: {}", e));
+                            }
+                        }
+                    } else {
+                        app.message = Some("Move cancelled".to_string());
+                    }
+                    continue;
+                }
+
+                if app.move_dialog.is_some() {
+                    app.handle_move_dialog_key(key.code);
+                    continue;
+                }
+
                 match key.code {
                     KeyCode::Char('q') => break,
                     KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
@@ -809,6 +1572,7 @@ fn main() -> io::Result<()> {
                             app.confirm_delete = Some((entry.path.clone(), entry.size));
                         }
                     }
+                    KeyCode::Char('m') => app.open_move_dialog(),
                     KeyCode::Char('r') => {
                         let path_names = app.get_nav_path_names();
                         app.start_scan(Some(path_names));

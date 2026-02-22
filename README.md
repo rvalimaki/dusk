@@ -26,6 +26,7 @@ dusk /path/to    # scan specific path
 | `Enter`/`→`/`l` | Open directory |
 | `Backspace`/`←`/`h` | Go back |
 | `d`/`Del` | Delete selected (requires `y` confirmation) |
+| `m` | Move selected to another location |
 | `r` | Rescan (preserves navigation position) |
 | `s` | Restart with sudo |
 | `.` | Toggle hidden files |
@@ -38,6 +39,7 @@ dusk /path/to    # scan specific path
 - **Bars relative to parent** so percentages and bar lengths match
 - **Dynamic bar width** that scales with terminal width
 - **In-tree delete** removes entries from memory instantly without rescanning
+- **Move files/directories** with target picker, Tab completion, history (last 5 targets persisted in `~/.config/dusk/move_history`), cross-device copy with progress bar and ETA, cancellable with Esc
 - **Rescan preserves navigation** so you return to the same directory
 - **Sudo re-exec** press `s` to restart as root, preserving current path
 
