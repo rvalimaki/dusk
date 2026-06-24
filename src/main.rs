@@ -44,12 +44,18 @@ struct Entry {
     children: Vec<Entry>,
 }
 
+enum ScanKind {
+    Initial,
+    Full { restore_names: Vec<String> },
+    Subtree { real_indices: Vec<usize> },
+}
+
 struct ScanState {
     progress: Arc<AtomicU64>,
     done: Arc<AtomicBool>,
     result: Arc<Mutex<Option<Entry>>>,
     _handle: thread::JoinHandle<()>,
-    restore_path: Option<Vec<String>>,
+    kind: ScanKind,
 }
 
 struct MoveDialog {
@@ -275,6 +281,31 @@ fn visible_to_real(entry: &Entry, visible_idx: usize, show_hidden: bool) -> usiz
     0
 }
 
+fn real_to_visible(entry: &Entry, real_idx: usize, show_hidden: bool) -> usize {
+    let mut count = 0;
+    for (i, child) in entry.children.iter().enumerate() {
+        if !show_hidden && child.name.starts_with('.') {
+            if i == real_idx {
+                return count;
+            }
+            continue;
+        }
+        if i == real_idx {
+            return count;
+        }
+        count += 1;
+    }
+    0
+}
+
+fn apply_size_delta(entry: &mut Entry, old: u64, new: u64) {
+    if new >= old {
+        entry.size = entry.size.saturating_add(new - old);
+    } else {
+        entry.size = entry.size.saturating_sub(old - new);
+    }
+}
+
 impl App {
     fn new(scan_path: PathBuf) -> Self {
         let name = scan_path
@@ -306,7 +337,7 @@ impl App {
         }
     }
 
-    fn start_scan(&mut self, restore_path: Option<Vec<String>>) {
+    fn start_scan(&mut self, scan_path: PathBuf, kind: ScanKind) {
         let progress = Arc::new(AtomicU64::new(0));
         let done = Arc::new(AtomicBool::new(false));
         let result: Arc<Mutex<Option<Entry>>> = Arc::new(Mutex::new(None));
@@ -314,11 +345,10 @@ impl App {
         let p = progress.clone();
         let d = done.clone();
         let r = result.clone();
-        let path = self.scan_path.clone();
 
         let handle = thread::spawn(move || {
             let cancel = AtomicBool::new(false);
-            let root = scan_directory(&path, &p, &cancel);
+            let root = scan_directory(&scan_path, &p, &cancel);
             *r.lock().unwrap() = Some(root);
             d.store(true, Ordering::Release);
         });
@@ -328,8 +358,26 @@ impl App {
             done,
             result,
             _handle: handle,
-            restore_path,
+            kind,
         });
+    }
+
+    fn start_subtree_scan(&mut self) {
+        let real_indices = self.current_real_indices();
+        if real_indices.is_empty() {
+            // We're at the root level — rescan from scan_path.
+            let scan_path = self.scan_path.clone();
+            let restore_names = self.get_nav_path_names();
+            self.start_scan(scan_path, ScanKind::Full { restore_names });
+            return;
+        }
+
+        let mut entry = &self.root;
+        for &ri in &real_indices {
+            entry = &entry.children[ri];
+        }
+        let scan_path = entry.path.clone();
+        self.start_scan(scan_path, ScanKind::Subtree { real_indices });
     }
 
     fn check_scan_complete(&mut self) {
@@ -344,16 +392,67 @@ impl App {
         }
 
         let scan = self.scanning.take().unwrap();
-        if let Some(root) = scan.result.lock().unwrap().take() {
-            self.root = root;
-            if let Some(path_names) = scan.restore_path {
-                self.restore_nav(&path_names);
-                self.message = Some("Rescan complete".to_string());
-            } else {
+        let Some(scanned) = scan.result.lock().unwrap().take() else {
+            return;
+        };
+
+        match scan.kind {
+            ScanKind::Initial => {
+                self.root = scanned;
                 self.nav_stack.clear();
                 self.cursor = 0;
             }
+            ScanKind::Full { restore_names } => {
+                self.root = scanned;
+                self.restore_nav(&restore_names);
+                self.message = Some("Rescan complete".to_string());
+            }
+            ScanKind::Subtree { real_indices } => {
+                self.apply_subtree_rescan(&real_indices, scanned);
+                self.message = Some("Rescan complete".to_string());
+            }
         }
+    }
+
+    fn apply_subtree_rescan(&mut self, real_indices: &[usize], scanned: Entry) {
+        if real_indices.is_empty() {
+            self.root = scanned;
+            self.nav_stack.clear();
+            self.cursor = 0;
+            return;
+        }
+
+        // Splice the new entry into the tree, capturing the old size so we can
+        // propagate the delta to ancestors.
+        let last = real_indices.len() - 1;
+        let new_size = scanned.size;
+        let old_size;
+        {
+            let mut entry: &mut Entry = &mut self.root;
+            for &ri in &real_indices[..last] {
+                entry = &mut entry.children[ri];
+            }
+            old_size = entry.children[real_indices[last]].size;
+            entry.children[real_indices[last]] = scanned;
+        }
+
+        // Apply size delta to root and every ancestor of the rescanned entry
+        // (ancestors only — the entry itself already carries new_size).
+        apply_size_delta(&mut self.root, old_size, new_size);
+        {
+            let mut entry: &mut Entry = &mut self.root;
+            for &ri in &real_indices[..last] {
+                entry = &mut entry.children[ri];
+                apply_size_delta(entry, old_size, new_size);
+            }
+        }
+
+        // Re-sort each ancestor level so each shrunk/grown node moves to its
+        // correct spot among its siblings, and follow the moved nodes in
+        // nav_stack so the user stays in the same logical place.
+        self.resort_ancestors(real_indices);
+
+        self.cursor = 0;
     }
 
     fn get_nav_path_names(&self) -> Vec<String> {
@@ -373,6 +472,62 @@ impl App {
             }
         }
         names
+    }
+
+    fn current_real_indices(&self) -> Vec<usize> {
+        let show_hidden = self.show_hidden;
+        let mut out = Vec::with_capacity(self.nav_stack.len());
+        let mut entry = &self.root;
+        for &vis_idx in &self.nav_stack {
+            let real_idx = visible_to_real(entry, vis_idx, show_hidden);
+            out.push(real_idx);
+            entry = &entry.children[real_idx];
+        }
+        out
+    }
+
+    // Sort each ancestor level along `path` (top-down) so the entry whose size
+    // changed re-orders correctly within its siblings. Updates `nav_stack` to
+    // follow the moved ancestors. The leaf level itself is not re-sorted.
+    fn resort_ancestors(&mut self, path: &[usize]) {
+        if path.is_empty() {
+            return;
+        }
+
+        let mut names: Vec<String> = Vec::with_capacity(path.len());
+        {
+            let mut entry = &self.root;
+            for &ri in path {
+                names.push(entry.children[ri].name.clone());
+                entry = &entry.children[ri];
+            }
+        }
+
+        let mut new_real: Vec<usize> = Vec::with_capacity(path.len());
+        {
+            let mut entry: &mut Entry = &mut self.root;
+            for name in &names {
+                entry.children.sort_by(|a, b| b.size.cmp(&a.size));
+                let pos = entry
+                    .children
+                    .iter()
+                    .position(|c| &c.name == name)
+                    .unwrap_or(0);
+                new_real.push(pos);
+                entry = &mut entry.children[pos];
+            }
+        }
+
+        let show_hidden = self.show_hidden;
+        let mut nav_stack = Vec::with_capacity(new_real.len());
+        let mut entry = &self.root;
+        for &ri in &new_real {
+            nav_stack.push(real_to_visible(entry, ri, show_hidden));
+            entry = &entry.children[ri];
+        }
+        // Replace only as many levels as we currently navigate; the resorted
+        // path always matches nav_stack length (we built it from nav_stack).
+        self.nav_stack = nav_stack;
     }
 
     fn restore_nav(&mut self, path_names: &[String]) {
@@ -514,22 +669,16 @@ impl App {
             entry.children.remove(cursor_real);
         }
 
+        // Each ancestor along real_indices just shrunk, so re-sort each
+        // ancestor's siblings and update nav_stack to track the moved nodes.
+        self.resort_ancestors(&real_indices);
+
         // Adjust cursor if it's now past the end
-        {
-            let mut entry = &self.root;
-            for &ri in &real_indices {
-                entry = &entry.children[ri];
-            }
-            let vis_count = entry
-                .children
-                .iter()
-                .filter(|c| show_hidden || !c.name.starts_with('.'))
-                .count();
-            if vis_count == 0 {
-                self.cursor = 0;
-            } else if self.cursor >= vis_count {
-                self.cursor = vis_count - 1;
-            }
+        let vis_count = self.child_count();
+        if vis_count == 0 {
+            self.cursor = 0;
+        } else if self.cursor >= vis_count {
+            self.cursor = vis_count - 1;
         }
 
         Some((deleted_path, deleted_size))
@@ -1442,7 +1591,7 @@ fn draw_move_progress_overlay(f: &mut Frame, progress: &MoveProgress, frame_coun
 
 fn draw_footer(f: &mut Frame, _app: &App, area: Rect) {
     let hints =
-        " \u{2191}/k \u{2193}/j:nav  \u{2192}/l/Enter:open  \u{2190}/h/Bksp:back  d/Del:delete  m:move  r:rescan  s:sudo  .:hidden  q:quit";
+        " \u{2191}/k \u{2193}/j:nav  \u{2192}/l/Enter:open  \u{2190}/h/Bksp:back  d/Del:delete  m:move  r/R:rescan  s:sudo  .:hidden  q:quit";
     let footer = Paragraph::new(Span::styled(hints, Style::default().fg(Color::DarkGray)));
     f.render_widget(footer, area);
 }
@@ -1451,8 +1600,8 @@ fn main() -> io::Result<()> {
     let cli = Cli::parse();
     let scan_path = cli.path.canonicalize().unwrap_or(cli.path.clone());
 
-    let mut app = App::new(scan_path);
-    app.start_scan(None);
+    let mut app = App::new(scan_path.clone());
+    app.start_scan(scan_path, ScanKind::Initial);
 
     enable_raw_mode()?;
     stdout().execute(EnterAlternateScreen)?;
@@ -1573,9 +1722,11 @@ fn main() -> io::Result<()> {
                         }
                     }
                     KeyCode::Char('m') => app.open_move_dialog(),
-                    KeyCode::Char('r') => {
-                        let path_names = app.get_nav_path_names();
-                        app.start_scan(Some(path_names));
+                    KeyCode::Char('r') => app.start_subtree_scan(),
+                    KeyCode::Char('R') => {
+                        let restore_names = app.get_nav_path_names();
+                        let scan_path = app.scan_path.clone();
+                        app.start_scan(scan_path, ScanKind::Full { restore_names });
                     }
                     KeyCode::Char('s') => {
                         disable_raw_mode()?;
