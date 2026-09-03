@@ -190,6 +190,30 @@ fn scan_directory(path: &Path, progress: &AtomicU64, cancel: &AtomicBool) -> Ent
     build_tree(&canon, &size_map, &dir_children, &is_dir_map)
 }
 
+/// Free (available to this user) and total bytes of the filesystem holding `path`.
+fn fs_space(path: &Path) -> Option<(u64, u64)> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut st) };
+    if rc != 0 {
+        return None;
+    }
+    let frsize = st.f_frsize as u64;
+    Some((st.f_bavail as u64 * frsize, st.f_blocks as u64 * frsize))
+}
+
+fn format_free_space(path: &Path) -> String {
+    match fs_space(path) {
+        Some((free, total)) if total > 0 => {
+            let pct = free as f64 / total as f64 * 100.0;
+            format!("free {} / {} ({:.0}%)", format_size(free), format_size(total), pct)
+        }
+        _ => "free: n/a".to_string(),
+    }
+}
+
 fn format_size(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
     const MIB: f64 = 1024.0 * 1024.0;
@@ -1149,6 +1173,10 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         ),
         Span::raw(format!("  {}  ", format_size(current.size))),
         Span::styled(
+            format!("[{}]", format_free_space(&current.path)),
+            Style::default().fg(Color::Green),
+        ),
+        Span::styled(
             root_indicator.to_string(),
             Style::default().fg(if app.is_root_user {
                 Color::Red
@@ -1297,23 +1325,27 @@ fn draw_delete_overlay(f: &mut Frame, path: &Path, size: u64) {
         Span::styled(display_path, Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
         Span::styled(format!("  ({})", size_str), Style::default().fg(Color::Yellow)),
     ]);
-    let line2 = Line::from(vec![
+    let line2 = Line::from(Span::styled(
+        "Permanent delete - not moved to trash, cannot be undone",
+        Style::default().fg(Color::Red),
+    ));
+    let line3 = Line::from(vec![
         Span::styled("y", Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)),
         Span::styled("/N  ", Style::default().fg(Color::DarkGray)),
     ]);
 
-    let popup_height = 4u16; // border + path line + y/N line + border
+    let popup_height = 5u16; // border + path line + warning line + y/N line + border
     let x = area.width.saturating_sub(popup_width) / 2;
     let y = area.height.saturating_sub(popup_height) / 2;
     let popup_area = Rect::new(x, y, popup_width, popup_height);
 
     f.render_widget(Clear, popup_area);
-    let paragraph = Paragraph::new(vec![line1, line2])
+    let paragraph = Paragraph::new(vec![line1, line2, line3])
         .alignment(Alignment::Center)
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .title(" Delete? ")
+                .title(" Delete permanently? ")
                 .border_style(Style::default().fg(Color::Red)),
         );
     f.render_widget(paragraph, popup_area);
@@ -1664,7 +1696,12 @@ fn main() -> io::Result<()> {
                         match result {
                             Ok(_) => {
                                 app.delete_selected();
-                                app.message = Some(format!("Deleted {}", path.display()));
+                                let parent = path.parent().unwrap_or(path);
+                                app.message = Some(format!(
+                                    "Deleted {} ({})",
+                                    path.display(),
+                                    format_free_space(parent)
+                                ));
                             }
                             Err(e) => {
                                 app.message = Some(format!("Error: {}", e));
